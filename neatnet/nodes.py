@@ -84,61 +84,83 @@ def split(
     --------
     inject_points : project off-line points onto the nearest line (no kink) and split.
     """
-    split_points = gpd.GeoSeries(split_points, crs=crs)
-    for split in split_points.drop_duplicates():
-        ix = cleaned_streets.sindex.query(split, predicate="dwithin", distance=eps)
-        row = cleaned_streets.iloc[ix]
-        edge = row.geometry
-        if edge.shape[0] == 1:
-            row = row.iloc[0]
-            lines_split = _snap_n_split(edge.item(), split, eps)
-            if lines_split.shape[0] > 1:
-                gdf_split = gpd.GeoDataFrame(geometry=lines_split, crs=crs)
-                gdf_split = _fill_attrs(gdf_split, row)
-                gdf_split["_status"] = "changed"
-                cleaned_streets = pd.concat(
-                    [cleaned_streets.drop(edge.index[0]), gdf_split],
-                    ignore_index=True,
-                )
-        elif edge.shape[0] > 1:
-            to_be_dropped = []
-            to_be_added = []
-            for i, e in edge.items():
-                lines_split = _snap_n_split(e, split, eps)
-                if lines_split.shape[0] > 1:
-                    to_be_dropped.append(i)
-                    to_be_added.append(lines_split)
+    split_points = gpd.GeoSeries(split_points, crs=crs).drop_duplicates()
+    if split_points.empty or len(cleaned_streets) == 0:
+        return cleaned_streets.reset_index(drop=True)
 
-            if to_be_added:
-                gdf_split = pd.DataFrame(
-                    {"geometry": to_be_added, "_orig": to_be_dropped}
-                ).explode("geometry")
-                gdf_split = pd.concat(
-                    [
-                        gdf_split.drop(columns="_orig").reset_index(drop=True),
-                        row.drop(columns="geometry")
-                        .loc[gdf_split["_orig"]]
-                        .reset_index(drop=True),
-                    ],
-                    axis=1,
-                )
-                gdf_split["_status"] = "changed"
-                cleaned_streets = pd.concat(
-                    [cleaned_streets.drop(to_be_dropped), gdf_split],
-                    ignore_index=True,
-                )
-                cleaned_streets = gpd.GeoDataFrame(
-                    cleaned_streets, geometry="geometry", crs=crs
-                )
+    # One index query for every point, then one pass over the affected edges.
+    #
+    # This used to iterate the points, rebuilding the whole frame with
+    # ``pd.concat`` for each one that landed on a line -- so cost grew as
+    # (points x edges), and the spatial index was invalidated and rebuilt every
+    # time. That is invisible on a well-noded network (an Overture road extract
+    # induces no nodes at all) but decisive on a mis-noded one: an Overture rail
+    # extract induces ~5,750 nodes per 40k edges, i.e. thousands of full-frame
+    # copies before anything else happens.
+    #
+    # Splitting each edge by *all* of its nearby points at once is equivalent to
+    # splitting it by them one after another: the parts are subsets of the
+    # original edge, so a point within eps of a part is within eps of the edge,
+    # and the resulting set of pieces is the same either way.
+    points = split_points.values
+    pt_ix, edge_ix = cleaned_streets.sindex.query(
+        points, predicate="dwithin", distance=eps
+    )
+    if len(edge_ix) == 0:
+        return cleaned_streets.reset_index(drop=True)
 
-    return cleaned_streets.reset_index(drop=True)
+    order = np.argsort(edge_ix, kind="stable")
+    pt_ix, edge_ix = pt_ix[order], edge_ix[order]
+    affected = np.unique(edge_ix)
+    starts = np.searchsorted(edge_ix, affected)
+    ends = np.append(starts[1:], len(edge_ix))
+
+    geoms = cleaned_streets.geometry.values
+    replaced: list[int] = []
+    pieces: list[np.ndarray] = []
+    for k, e in enumerate(affected):
+        near = points[pt_ix[starts[k] : ends[k]]]
+        splitter = near[0] if len(near) == 1 else shapely.multipoints(near)
+        parts = _snap_n_split(geoms[e], splitter, eps)
+        if parts.shape[0] > 1:
+            replaced.append(int(e))
+            pieces.append(parts)
+
+    if not replaced:
+        return cleaned_streets.reset_index(drop=True)
+
+    # Take whole source rows for the new pieces, which carries list-valued
+    # attributes per row rather than broadcasting them elementwise (gh#213).
+    source = np.repeat(np.asarray(replaced), [len(p) for p in pieces])
+    new = cleaned_streets.iloc[source].copy()
+    new = new.set_geometry(
+        gpd.GeoSeries(np.concatenate(pieces), crs=crs, index=new.index)
+    )
+    new["_status"] = "changed"
+
+    keep = np.ones(len(cleaned_streets), dtype=bool)
+    keep[replaced] = False
+    combined = pd.concat([cleaned_streets[keep], new], ignore_index=True)
+
+    return gpd.GeoDataFrame(
+        combined, geometry=cleaned_streets.active_geometry_name, crs=crs
+    ).reset_index(drop=True)
 
 
 def _snap_n_split(e: shapely.LineString, s: shapely.Point, tol: float) -> np.ndarray:
-    """Snap edge to point and return the split parts."""
+    """Snap edge to point and return the split parts.
+
+    Parts shorter than the snapping tolerance are dropped alongside empty ones.
+    Splitting by two points that are distinct but closer together than that
+    tolerance leaves a degenerate piece between them; below the tolerance the
+    two points are not distinguishable anyway, so the piece is an artefact of
+    the split rather than an edge, and it would otherwise survive into the
+    network as a zero-length link.
+    """
     snapped = shapely.snap(e, s, tolerance=tol)
     _lines_split = shapely.get_parts(shapely.ops.split(snapped, s))
-    return _lines_split[~shapely.is_empty(_lines_split)]
+    keep = ~shapely.is_empty(_lines_split) & (shapely.length(_lines_split) > tol)
+    return _lines_split[keep]
 
 
 def _status(x: pd.Series) -> str:

@@ -85,7 +85,40 @@ Setting `VORONOI_POINT_BUDGET = None` restores exact upstream behaviour, and
 that path is used as the regression test: with the budget off, output is
 byte-identical to stock neatnet.
 
-### 3. Optional cluster-size guards — `neatify(max_cluster_span=…)`
+### 3. `split()` splits each edge once — `nodes.py`
+
+`split()` iterated the split points, and for every point that landed on a line
+it rebuilt the entire frame with `pd.concat` — invalidating and rebuilding the
+spatial index each time. Cost grew as (points × edges).
+
+This is invisible on road data and decisive on rail. An Overture road extract is
+well noded, so `induce_nodes` finds *zero* points to split on and the function
+never runs its loop. An Overture rail extract is systematically mis-noded and
+yields ~5,750 points per 40k edges — thousands of full-frame copies before
+`neatify` does any actual work. It is why a Germany rail tile appeared to hang.
+
+Now: one index query for all points, then one pass over the affected edges,
+splitting each by *all* of its nearby points at once. That is equivalent to
+splitting them one after another — the parts are subsets of the original edge,
+so a point within `eps` of a part is within `eps` of the edge.
+
+| edges | split points | original | vectorised | speedup |
+|---|---|---|---|---|
+| 20,000 | 4,147 | 39.1 s | 0.55 s | 72× |
+| 60,000 | 6,412 | 126.8 s | 0.86 s | 148× |
+
+The speedup grows with size, as a quadratic term disappearing should.
+
+`_snap_n_split` now also drops parts shorter than the snapping tolerance.
+Splitting by two points closer together than `eps` leaves a degenerate piece
+between them; below `eps` those points are not distinguishable anyway, so the
+piece is an artefact of the split and would otherwise enter the network as a
+zero-length link. With that, old and new agree on row count exactly (24,139 on
+the 20k rail case); 2 of 24,139 geometries differ, by 0.00008 m and 0.00003 m,
+and total length differs by 0.0001 m in 5,934 km. On road, output is
+byte-identical to stock neatnet.
+
+### 4. Optional cluster-size guards — `neatify(max_cluster_span=…)`
 
 `max_cluster_span` / `max_cluster_artifacts` skip clusters above a size. **Off
 by default**, and deliberately so: the first version of this patch defaulted
@@ -96,7 +129,7 @@ simplification that makes neatnet worth running (Cologne: 6,571 edges kept
 versus 2,935). The guards remain available for callers who want them; cost is
 bounded by the point budget instead.
 
-### 4. `neatify_chunked` — `chunked.py`
+### 5. `neatify_chunked` — `chunked.py`
 
 Partitioned, parallel execution. The algorithm is local — every edit is confined
 to the neighbourhood of a small artifact — so the network can be split, and
@@ -165,10 +198,10 @@ the per-tile peak, so halving the tile size buys headroom for more workers.
 
 ## Upstreaming
 
-Changes 1 and 2 are self-contained and behaviour-preserving by default (1
-exactly; 2 only alters clusters that would otherwise be unbounded) and are the
-natural candidates for a PR. Change 4 is additive — a new module, no existing
-call path touched.
+Changes 1, 2 and 3 are self-contained and behaviour-preserving by default (1
+and 3 exactly on road; 2 only alters clusters that would otherwise be unbounded)
+and are the natural candidates for a PR. Change 5 is additive — a new module, no
+existing call path touched.
 
 ## Not done
 
@@ -178,7 +211,10 @@ networkx graphs where scipy `csgraph` would do, and `remove_interstitial_nodes`
 merges every group through a Python lambda including the singletons. Together
 these were ~2% of runtime on the Cologne slice (1.1 s + 0.9 s + 0.6 s of 102 s).
 They would matter for a *global* post-merge pass over the assembled output;
-`neatify_chunked` avoids needing one, so they were left alone. `momepy.COINS`
+`neatify_chunked` avoids needing one, so they were left alone. (`split()` was on
+this list too, on the same evidence, until rail showed road had simply never
+exercised it — a reminder that "profiled as irrelevant" is only ever a statement
+about the data profiled.) `momepy.COINS`
 via `continuity()` is the largest remaining single cost (~40% of per-tile
 runtime, called 5× per tile on the full tile network) and is upstream of this
 fork; tiling bounds it rather than fixing it.
