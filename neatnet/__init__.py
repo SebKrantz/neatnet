@@ -1,9 +1,11 @@
 import contextlib
 from importlib.metadata import PackageNotFoundError, version
 
-from . import simplify
+from . import geometry, simplify
 from .artifacts import FaceArtifacts, get_artifacts
+from .chunked import neatify_chunked, tile_network
 from .gaps import close_gaps, extend_lines
+from .geometry import set_voronoi_point_budget
 from .nodes import (
     consolidate_nodes,
     fix_topology,

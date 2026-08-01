@@ -349,6 +349,8 @@ def neatify_pairs(
     clip_limit: float | int = 2,
     simplification_factor: float | int = 2,
     consolidation_tolerance: float | int = 10,
+    max_cluster_span: float | int | None = None,
+    max_cluster_artifacts: int | None = None,
 ) -> gpd.GeoDataFrame:
     """Simplification of pairs of face artifacts – the second simplification step in
     the procedure detailed in ``simplify.neatify_loop()``.
@@ -521,9 +523,50 @@ def neatify_pairs(
             simplification_factor=simplification_factor,
             min_dangle_length=min_dangle_length,
             consolidation_tolerance=consolidation_tolerance,
+            max_cluster_span=max_cluster_span,
+            max_cluster_artifacts=max_cluster_artifacts,
         )
 
     return streets_cleaned
+
+
+def _oversized_clusters(
+    artifacts: gpd.GeoDataFrame,
+    max_cluster_span: float | int | None,
+    max_cluster_artifacts: int | None,
+) -> np.ndarray:
+    """Flag artifact clusters too large to be a real intersection.
+
+    Clusters are connected components of *touching* artifact polygons, so on
+    networks whose faces are large -- a major-roads-only extract, say, where
+    every city block is a face -- adjacency chains across an entire region and
+    one "cluster" ends up spanning tens of kilometres. Skeletonising such a
+    component is both meaningless (its Voronoi medial axis replaces the road
+    layout rather than a junction) and unbounded in cost: the linework is
+    densified to ``max_segment_length`` before triangulation, so a cluster
+    covering thousands of km of streets feeds millions of points to Qhull.
+
+    Returns a boolean mask over ``artifacts`` rows marking members of clusters
+    that exceed either limit.
+    """
+
+    if max_cluster_span is None and max_cluster_artifacts is None:
+        return np.zeros(len(artifacts), dtype=bool)
+
+    comp = artifacts["comp"].values
+    bounds = artifacts.bounds
+    grouped = bounds.groupby(comp)
+    span = np.hypot(
+        grouped["maxx"].max() - grouped["minx"].min(),
+        grouped["maxy"].max() - grouped["miny"].min(),
+    )
+    bad = pd.Series(False, index=span.index)
+    if max_cluster_span is not None:
+        bad |= span > max_cluster_span
+    if max_cluster_artifacts is not None:
+        bad |= pd.Series(comp).value_counts().reindex(span.index) > max_cluster_artifacts
+
+    return bad.reindex(comp).values
 
 
 def neatify_clusters(
@@ -535,6 +578,8 @@ def neatify_clusters(
     simplification_factor: float | int = 2,
     min_dangle_length: float | int = 20,
     consolidation_tolerance: float | int = 10,
+    max_cluster_span: float | int | None = None,
+    max_cluster_artifacts: int | None = None,
 ) -> gpd.GeoDataFrame:
     """Simplification of clusters of face artifacts – the third simplification step in
     the procedure detailed in ``simplify.neatify_loop()``.
@@ -563,6 +608,17 @@ def neatify_clusters(
         removed or not.
     consolidation_tolerance : float | int = 10
         Tolerance passed to node consolidation when generating Voronoi skeletons.
+    max_cluster_span : float | int | None = None
+        Skip artifact clusters whose bounding-box diagonal exceeds this value,
+        in CRS units. Off by default: oversized clusters are usually genuine --
+        the chained slivers between dual carriageways form one component across
+        a whole region -- and skipping them forfeits real simplification. Their
+        *cost* is bounded by ``geometry.VORONOI_POINT_BUDGET`` instead. Use this
+        only when such clusters should be left alone on quality grounds.
+    max_cluster_artifacts : int | None = None
+        Skip artifact clusters containing more than this many artifacts.
+        Complements ``max_cluster_span`` for dense chains of small faces.
+        ``None`` disables this guard.
 
     Returns
     -------
@@ -576,6 +632,21 @@ def neatify_clusters(
     # Collect changes
     to_drop: list[int] = []
     to_add: list[int] = []
+
+    oversized = _oversized_clusters(artifacts, max_cluster_span, max_cluster_artifacts)
+    if oversized.any():
+        n_skipped = artifacts.loc[oversized, "comp"].nunique()
+        warnings.warn(
+            f"Skipping {n_skipped} artifact cluster(s) covering "
+            f"{int(oversized.sum())} artifacts that exceed the cluster size "
+            "limits (see `max_cluster_span` / `max_cluster_artifacts`). Their "
+            "streets are left unsimplified.",
+            UserWarning,
+            stacklevel=2,
+        )
+        artifacts = artifacts[~oversized]
+        if artifacts.empty:
+            return streets
 
     for _, artifact in artifacts.groupby("comp"):
         # Get artifact cluster polygon
@@ -732,6 +803,8 @@ def neatify(
     angle_threshold: float = 120,
     eps: float = 1e-4,
     n_loops: int = 2,
+    max_cluster_span: float | int | None = None,
+    max_cluster_artifacts: int | None = None,
 ) -> gpd.GeoDataFrame:
     """Top-level workflow for simplifying street networks.
 
@@ -852,6 +925,16 @@ def neatify(
     n_loops : int = 2
         Number of loops through the simplification pipeline. It is recommended to stick
         to the default value and increase it only very conservatively.
+    max_cluster_span : float | int | None = None
+        Skip artifact clusters whose bounding-box diagonal exceeds this value, in
+        CRS units. Face artifacts that merely touch chain into one cluster, so on
+        networks with large faces a single cluster can span a whole region. Such
+        clusters are usually still legitimate (the sliver chain between dual
+        carriageways), so this is off by default and their cost is bounded by
+        ``geometry.VORONOI_POINT_BUDGET`` instead.
+    max_cluster_artifacts : int | None = None
+        Skip artifact clusters containing more than this many artifacts.
+        ``None`` disables it.
 
     Returns
     -------
@@ -927,6 +1010,8 @@ def neatify(
         consolidation_tolerance=consolidation_tolerance,
         eps=eps,
         angle_threshold=angle_threshold,
+        max_cluster_span=max_cluster_span,
+        max_cluster_artifacts=max_cluster_artifacts,
     )
 
     # This is potentially fixing some minor erroneous edges coming from Voronoi
@@ -981,6 +1066,8 @@ def neatify_loop(
     consolidation_tolerance: float | int = 10,
     angle_threshold: float = 120,
     eps: float = 1e-4,
+    max_cluster_span: float | int | None = None,
+    max_cluster_artifacts: int | None = None,
 ) -> gpd.GeoDataFrame:
     """Perform an iteration of the simplification procedure which includes:
         1. Removal of false nodes
@@ -1065,6 +1152,8 @@ def neatify_loop(
             clip_limit=clip_limit,
             simplification_factor=simplification_factor,
             consolidation_tolerance=consolidation_tolerance,
+            max_cluster_span=max_cluster_span,
+            max_cluster_artifacts=max_cluster_artifacts,
         )
     if not clusters.empty:
         streets = neatify_clusters(
@@ -1075,6 +1164,8 @@ def neatify_loop(
             eps=eps,
             min_dangle_length=min_dangle_length,
             consolidation_tolerance=consolidation_tolerance,
+            max_cluster_span=max_cluster_span,
+            max_cluster_artifacts=max_cluster_artifacts,
         )
 
     if "coins_group" in streets.columns:

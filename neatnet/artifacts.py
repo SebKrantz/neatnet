@@ -23,6 +23,98 @@ from .nodes import weld_edges
 logger = logging.getLogger(__name__)
 
 
+def threshold_from_index(
+    values,
+    *,
+    height_mins: float = -np.inf,
+    height_maxs: float = 0.008,
+    prominence: float = 0.00075,
+    max_samples: int | None = 200_000,
+    random_state: int = 0,
+) -> dict:
+    """Locate the face-artifact threshold in a distribution of index values.
+
+    The face artifact index is expected to be bimodal -- one mode for genuine
+    urban blocks, one for the small slivers that transport geometry leaves
+    behind -- and the threshold is the valley between them. Split out of
+    :class:`FaceArtifacts` so the same estimate can be made from a *pooled*
+    sample of index values gathered across many tiles, which is what
+    :func:`neatnet.neatify_chunked` needs: a threshold derived per tile makes
+    simplification depth vary from tile to tile and the seams show.
+
+    Parameters
+    ----------
+    values : array-like
+        Face artifact index values.
+    height_mins, height_maxs, prominence : float
+        Peak/valley detection parameters, as in :class:`FaceArtifacts`.
+    max_samples : int | None = 200000
+        Subsample above this many values before fitting the KDE. Evaluating a
+        Gaussian KDE costs O(grid x samples), so a global network -- tens of
+        millions of faces -- would spend hours resolving a threshold that a
+        sample pins down to more decimal places than matter.
+    random_state : int = 0
+        Seed for that subsampling, so a run is reproducible.
+
+    Returns
+    -------
+    dict
+        ``threshold`` (``float`` or ``None`` if the distribution is not
+        bimodal), plus the ``kde``, ``pdf``, ``peaks``, ``d_peaks``, ``valleys``
+        and ``d_valleys`` diagnostics.
+    """
+
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    empty = {
+        "threshold": None, "kde": None, "pdf": None,
+        "peaks": None, "d_peaks": None, "valleys": None, "d_valleys": None,
+    }
+    if values.size < 2:
+        return empty
+
+    fit = values
+    if max_samples is not None and values.size > max_samples:
+        rng = np.random.default_rng(random_state)
+        fit = rng.choice(values, size=max_samples, replace=False)
+
+    grid = np.linspace(values.min(), values.max(), 1000)
+    try:
+        kde = gaussian_kde(fit, bw_method="silverman")
+    except np.linalg.LinAlgError:
+        # every value identical -- no distribution to find a valley in
+        return empty
+    pdf = kde.pdf(grid)
+
+    peaks, d_peaks = find_peaks(
+        x=pdf, height=height_maxs, threshold=None, distance=None,
+        prominence=prominence, width=1, plateau_size=None,
+    )
+    valleys, d_valleys = find_peaks(
+        x=-pdf + 1, height=height_mins, threshold=None, distance=None,
+        prominence=prominence, width=1, plateau_size=None,
+    )
+    out = {
+        "threshold": None, "kde": kde, "pdf": pdf,
+        "peaks": peaks, "d_peaks": d_peaks,
+        "valleys": valleys, "d_valleys": d_valleys,
+    }
+    if len(peaks) <= 1 or len(valleys) == 0:
+        return out
+
+    highest_peak_index = peaks[np.argmax(d_peaks["peak_heights"])]
+    peak_bounds = list(zip(peaks[:-1], peaks[1:], strict=True))
+    peak_bounds_accepted = [b for b in peak_bounds if highest_peak_index in b]
+    valleys_accepted = [
+        v for v in valleys
+        if any(v in range(b[0], b[1]) for b in peak_bounds_accepted)
+    ]
+    if not valleys_accepted:
+        return out
+    out["threshold"] = float(grid[valleys_accepted[0]])
+    return out
+
+
 class FaceArtifacts:
     """Identify face artifacts in street networks.
 
@@ -140,74 +232,21 @@ class FaceArtifacts:
                 "'isoperimetric_quotient', 'diameter_ratio']"
             )
 
-        # parameters for peak/valley finding
-        peak_parameters = {
-            "height_mins": height_mins,
-            "height_maxs": height_maxs,
-            "prominence": prominence,
-        }
-        mylinspace = np.linspace(
-            self.polygons["face_artifact_index"].min(),
-            self.polygons["face_artifact_index"].max(),
-            1000,
+        found = threshold_from_index(
+            self.polygons["face_artifact_index"].values,
+            height_mins=height_mins,
+            height_maxs=height_maxs,
+            prominence=prominence,
         )
+        self.kde = found["kde"]
+        self.pdf = found["pdf"]
+        self.peaks = found["peaks"]
+        self.d_peaks = found["d_peaks"]
+        self.valleys = found["valleys"]
+        self.d_valleys = found["d_valleys"]
+        self.threshold = found["threshold"]
 
-        self.kde = gaussian_kde(
-            self.polygons["face_artifact_index"], bw_method="silverman"
-        )
-        self.pdf = self.kde.pdf(mylinspace)
-
-        # find peaks
-        self.peaks, self.d_peaks = find_peaks(
-            x=self.pdf,
-            height=peak_parameters["height_maxs"],
-            threshold=None,
-            distance=None,
-            prominence=peak_parameters["prominence"],
-            width=1,
-            plateau_size=None,
-        )
-
-        # find valleys
-        self.valleys, self.d_valleys = find_peaks(
-            x=-self.pdf + 1,
-            height=peak_parameters["height_mins"],
-            threshold=None,
-            distance=None,
-            prominence=peak_parameters["prominence"],
-            width=1,
-            plateau_size=None,
-        )
-
-        # check if we have at least 2 peaks
-        condition_2peaks = len(self.peaks) > 1
-
-        # check if we have at least 1 valley
-        condition_1valley = len(self.valleys) > 0
-
-        conditions = [condition_2peaks, condition_1valley]
-
-        # if both these conditions are true, we find the artifact index
-        if all(conditions):
-            # find list order of highest peak
-            highest_peak_listindex = np.argmax(self.d_peaks["peak_heights"])
-            # find index (in linspace) of highest peak
-            highest_peak_index = self.peaks[highest_peak_listindex]
-            # define all possible peak ranges fitting our definition
-            peak_bounds = list(zip(self.peaks[:-1], self.peaks[1:], strict=True))
-            peak_bounds_accepted = [b for b in peak_bounds if highest_peak_index in b]
-            # find all valleys that lie between two peaks
-            valleys_accepted = [
-                v_index
-                for v_index in self.valleys
-                if any(v_index in range(b[0], b[1]) for b in peak_bounds_accepted)
-            ]
-            # the value of the first of those valleys is our artifact index
-            # get the order of the valley
-            valley_index = valleys_accepted[0]
-
-            # derive threshold value for given option from index/linspace
-            self.threshold = float(mylinspace[valley_index])
+        if self.threshold is not None:
             self.face_artifacts = self.polygons[
                 self.polygons.face_artifact_index < self.threshold
             ]
@@ -219,7 +258,6 @@ class FaceArtifacts:
                 UserWarning,
                 stacklevel=2,
             )
-            self.threshold = None
             self.face_artifacts = None
 
 

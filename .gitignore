@@ -171,3 +171,6 @@ cache/
 
 ci_artifacts/
 docs/source/generated
+# local benchmark data/outputs (large, regenerable via bench/slice_overture.py)
+bench/data/
+bench/out/
