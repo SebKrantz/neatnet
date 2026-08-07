@@ -14,6 +14,8 @@ from scipy import sparse
 from scipy.cluster import hierarchy
 from sklearn.cluster import DBSCAN
 
+from .attrs import attr_columns, dominant_key, representative_values
+
 
 def _fill_attrs(gdf: gpd.GeoDataFrame, source_row: pd.Series) -> gpd.GeoDataFrame:
     """Thoughtful attribute assignment to lines split into segments by new nodes –
@@ -142,6 +144,13 @@ def split(
     keep[replaced] = False
     combined = pd.concat([cleaned_streets[keep], new], ignore_index=True)
 
+    # NOTE: row *order* differs from the sequential implementation. Upstream
+    # rewrites the whole frame per point, so a split edge migrates to the end
+    # each time any point touches it, and the final order encodes that walk.
+    # Splitting every edge once, by all of its points at once, cannot reproduce
+    # that without giving back the speedup. The set of geometries is identical
+    # -- verified on the `fix_topology` fixture and on real extracts -- and
+    # nothing in the pipeline reads row order.
     return gpd.GeoDataFrame(
         combined, geometry=cleaned_streets.active_geometry_name, crs=crs
     ).reset_index(drop=True)
@@ -572,7 +581,11 @@ def _loops_and_non_loops(
 
 
 def remove_interstitial_nodes(
-    gdf: gpd.GeoSeries | gpd.GeoDataFrame, *, aggfunc: str | dict = "first", **kwargs
+    gdf: gpd.GeoSeries | gpd.GeoDataFrame,
+    *,
+    aggfunc: str | dict = "first",
+    dominant_key: str | None = None,
+    **kwargs,
 ) -> gpd.GeoSeries | gpd.GeoDataFrame:
     """Clean topology of existing LineString geometry by removal of nodes of degree 2.
 
@@ -584,7 +597,13 @@ def remove_interstitial_nodes(
         Input edgelines process. If any edges are ``MultiLineString`` they
         will be exploded into constituent ``LineString`` components.
     aggfunc : str | dict = 'first'
-        Aggregate function for processing non-spatial component.
+        Aggregate function for processing non-spatial component. The extra
+        value ``"dominant"`` -- either on its own or as the entry for
+        individual columns in a dict -- takes those columns from the longest
+        contributing edge that has a value, rather than the first one. All
+        ``"dominant"`` columns are read off the *same* edge, so an aggregated
+        row stays internally consistent (a ``motorway`` keeps the motorway's
+        speed). See :mod:`neatnet.attrs`.
     **kwargs
         Keyword arguments for ``aggfunc``.
 
@@ -615,8 +634,39 @@ def remove_interstitial_nodes(
 
     # Process non-spatial component
     data = gdf.drop(labels=gdf.geometry.name, axis=1)
-    aggregated_data = data.groupby(by=labels).agg(aggfunc, **kwargs)
-    aggregated_data.columns = aggregated_data.columns.to_flat_index()
+    if isinstance(aggfunc, dict):
+        dominant = [
+            c for c, f in aggfunc.items() if f == "dominant" and c in data.columns
+        ]
+        remainder = {
+            c: f for c, f in aggfunc.items() if c in data.columns and c not in dominant
+        }
+    elif aggfunc == "dominant":
+        dominant, remainder = list(data.columns), {}
+    else:
+        dominant, remainder = [], aggfunc
+
+    if dominant:
+        aggregated_data = representative_values(
+            data,
+            labels,
+            shapely.length(gdf.geometry.values),
+            dominant,
+            key=dominant_key,
+        )
+        if remainder:
+            other = data.groupby(by=labels).agg(remainder, **kwargs)
+            other.columns = other.columns.to_flat_index()
+            aggregated_data = aggregated_data.join(other)
+        # pandas orders `.agg(dict)` output by dict key order; match it so
+        # turning "dominant" on does not reshuffle a caller's columns
+        order = list(aggfunc) if isinstance(aggfunc, dict) else list(data.columns)
+        aggregated_data = aggregated_data[
+            [c for c in order if c in aggregated_data.columns]
+        ]
+    else:
+        aggregated_data = data.groupby(by=labels).agg(aggfunc, **kwargs)
+        aggregated_data.columns = aggregated_data.columns.to_flat_index()
 
     # Process spatial component
     g = gdf.groupby(group_keys=False, by=labels)[gdf.geometry.name].agg(
@@ -699,6 +749,7 @@ def fix_topology(
     streets: gpd.GeoDataFrame,
     *,
     eps: float = 1e-4,
+    preserve_attrs: bool | str = False,
     **kwargs,
 ) -> gpd.GeoDataFrame:
     """Fix street network topology. This ensures correct topology of the network by:
@@ -729,6 +780,15 @@ def fix_topology(
     """
     streets = streets[~streets.geometry.normalize().duplicated()].copy()
     streets_w_nodes = induce_nodes(streets, eps=eps)
+    if preserve_attrs and "aggfunc" not in kwargs:
+        cols = attr_columns(streets_w_nodes.columns, streets_w_nodes.geometry.name)
+        if cols:
+            # every column must be named, or it is dropped from the result
+            kwargs["aggfunc"] = {
+                c: ("dominant" if c in cols else "first")
+                for c in streets_w_nodes.columns.drop(streets_w_nodes.geometry.name)
+            }
+            kwargs.setdefault("dominant_key", dominant_key(preserve_attrs))
     return remove_interstitial_nodes(streets_w_nodes, **kwargs)
 
 
@@ -737,6 +797,7 @@ def consolidate_nodes(
     *,
     tolerance: float = 2.0,
     preserve_ends: bool = False,
+    preserve_attrs: bool | str = False,
 ) -> gpd.GeoSeries:
     """Return geometry with consolidated nodes.
 
@@ -833,6 +894,17 @@ def consolidate_nodes(
     spiders = []
     midpoints = []
 
+    # donor bookkeeping for the spider legs, resolved against the *pre-cut*
+    # geometry -- ``geom`` is shortened inside the loop
+    attr_cols = (
+        attr_columns(gdf.columns, gdf.active_geometry_name) if preserve_attrs else []
+    )
+    if attr_cols:
+        _lengths = shapely.length(geom.values)
+        _valid = gdf[attr_cols].notna().any(axis=1).values
+    donors: list[int] = []
+    leg_counts: list[int] = []
+
     clusters = change.dissolve(change["lab"])
 
     # TODO: not optimal but avoids some MultiLineStrings but not all
@@ -860,20 +932,38 @@ def consolidate_nodes(
             )
             spiders.append(spider)
 
+            if attr_cols:
+                ok = _valid[inds]
+                w = np.where(ok, _lengths[inds], -1.0)
+                donors.append(int(inds[np.argmax(w)]) if ok.any() else -1)
+                leg_counts.append(len(pts))
+
     gdf = gdf.set_geometry(geom)
     gdf["_status"] = status
 
     if spiders:
         # combine geometries
         geoms = np.hstack(spiders)
-        gdf = pd.concat([gdf, gpd.GeoDataFrame(geometry=geoms, crs=geom.crs)])
+        spider_gdf = gpd.GeoDataFrame(geometry=geoms, crs=geom.crs)
+        # spider legs replace the cut-out ends of the streets meeting at the
+        # cluster, so let them inherit from those streets rather than come back
+        # null the way upstream leaves them
+        if attr_cols:
+            rep = np.repeat(np.asarray(donors, dtype=np.int64), leg_counts)
+            vals = gdf[attr_cols].iloc[np.where(rep < 0, 0, rep)].reset_index(drop=True)
+            if (rep < 0).any():
+                vals.loc[rep < 0, :] = np.nan
+            for c in attr_cols:
+                spider_gdf[c] = vals[c].values
+        gdf = pd.concat([gdf, spider_gdf])
 
     agg: dict[str, str | typing.Callable] = {"_status": _status}
     for c in gdf.columns.drop(gdf.active_geometry_name):
         if c != "_status":
-            agg[c] = "first"
+            agg[c] = "dominant" if c in attr_cols else "first"
     return remove_interstitial_nodes(
         gdf[~gdf.geometry.is_empty].explode(),
         # NOTE: this aggfunc needs to be able to process all the columns
         aggfunc=agg,
+        dominant_key=dominant_key(preserve_attrs),
     )

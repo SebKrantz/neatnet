@@ -17,6 +17,13 @@ from .artifacts import (
     nx_gx_cluster,
     nx_gx_identical,
 )
+from .attrs import (
+    _Provenance,
+    attr_columns,
+    clipped_lengths,
+    dominant_key,
+    inherit,
+)
 from .continuity import continuity, get_stroke_info
 from .nodes import (
     _nodes_degrees_from_edges,
@@ -153,6 +160,7 @@ def neatify_singletons(
     clip_limit: float | int = 2,
     simplification_factor: float | int = 2,
     consolidation_tolerance: float | int = 10,
+    preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Simplification of singleton face artifacts – the first simplification step in
     the procedure detailed in ``simplify.neatify_loop()``.
@@ -231,8 +239,15 @@ def neatify_singletons(
     artifacts["ces_type"] = ces_type
 
     # Collect changes
+    attr_cols = (
+        attr_columns(streets.columns, streets.active_geometry_name)
+        if preserve_attrs
+        else []
+    )
     to_drop: list[int] = []
-    to_add: list[int] = []
+    to_add: list = (
+        _Provenance(streets[attr_cols], streets.length.values) if attr_cols else []
+    )
     split_points: list[shapely.Point] = []
 
     # Isolate planar artifacts
@@ -248,9 +263,12 @@ def neatify_singletons(
         cestype = artifact.ces_type
 
         # Get edges relevant for an artifact
-        edges = streets.iloc[
-            streets.sindex.query(artifact.buffered, predicate="covers")
-        ]
+        _pos = streets.sindex.query(artifact.buffered, predicate="covers")
+        edges = streets.iloc[_pos]
+        # anything added while resolving this artifact inherits from the
+        # dominant street the artifact is about to consume
+        if attr_cols:
+            to_add.select(_pos)
 
         # Dispatch by typology
         try:
@@ -317,6 +335,10 @@ def neatify_singletons(
         _add_merged = gpd.GeoSeries(to_add).line_merge()
         new = gpd.GeoDataFrame(geometry=_add_merged, crs=streets.crs).explode()
         new = new[~new.normalize().duplicated()].copy()
+        # ``explode`` keeps the ``to_add`` position in the index, so provenance
+        # still lines up here -- do this before the index is reset by concat
+        if attr_cols:
+            new = inherit(new, to_add, streets, attr_cols)
         new["_status"] = "new"
         new.geometry = new.simplify(max_segment_length * simplification_factor)
         new_streets = pd.concat([cleaned_streets, new], ignore_index=True)
@@ -325,9 +347,11 @@ def neatify_singletons(
             if c != "_status":
                 # returning first non null as we may be joining new with existing
                 # and want attributes from existing
-                agg[c] = "first"
+                agg[c] = "dominant" if c in attr_cols else "first"
         non_empties = new_streets[~(new_streets.is_empty | new_streets.geometry.isna())]
-        new_streets = remove_interstitial_nodes(non_empties, aggfunc=agg)
+        new_streets = remove_interstitial_nodes(
+            non_empties, aggfunc=agg, dominant_key=dominant_key(preserve_attrs)
+        )
 
         final = new_streets
     else:
@@ -351,6 +375,7 @@ def neatify_pairs(
     consolidation_tolerance: float | int = 10,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Simplification of pairs of face artifacts – the second simplification step in
     the procedure detailed in ``simplify.neatify_loop()``.
@@ -432,11 +457,16 @@ def neatify_pairs(
             "coins_end": lambda x: x.any(),
             "_status": _status,
         }
+        _attrs = (
+            attr_columns(streets.columns, streets.active_geometry_name)
+            if preserve_attrs
+            else []
+        )
         for c in streets.columns.drop(
             [streets.active_geometry_name, "coins_count"], errors="ignore"
         ):
             if c not in agg:
-                agg[c] = "first"
+                agg[c] = "dominant" if c in _attrs else "first"
 
         sol_drop = "solution == 'drop_interline'"
         sol_iter = "solution == 'iterate'"
@@ -449,6 +479,7 @@ def neatify_pairs(
         streets_cleaned = remove_interstitial_nodes(
             _drop_streets,
             aggfunc=agg,
+            dominant_key=dominant_key(preserve_attrs),
         )
 
         # Isolate drops to create merged pairs
@@ -500,6 +531,7 @@ def neatify_pairs(
             min_dangle_length=min_dangle_length,
             simplification_factor=simplification_factor,
             consolidation_tolerance=consolidation_tolerance,
+            preserve_attrs=preserve_attrs,
         )
         # Second instance – w/ COINS
         if not _2nd.empty:
@@ -512,6 +544,7 @@ def neatify_pairs(
                 min_dangle_length=min_dangle_length,
                 simplification_factor=simplification_factor,
                 consolidation_tolerance=consolidation_tolerance,
+                preserve_attrs=preserve_attrs,
             )
 
     # Dispatch cluster simplifier
@@ -525,6 +558,7 @@ def neatify_pairs(
             consolidation_tolerance=consolidation_tolerance,
             max_cluster_span=max_cluster_span,
             max_cluster_artifacts=max_cluster_artifacts,
+            preserve_attrs=preserve_attrs,
         )
 
     return streets_cleaned
@@ -580,6 +614,7 @@ def neatify_clusters(
     consolidation_tolerance: float | int = 10,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Simplification of clusters of face artifacts – the third simplification step in
     the procedure detailed in ``simplify.neatify_loop()``.
@@ -616,6 +651,20 @@ def neatify_clusters(
         *cost* is bounded by ``geometry.VORONOI_POINT_BUDGET`` instead. Use this
         only when such clusters should be left alone on quality grounds.
     max_cluster_artifacts : int | None = None
+    preserve_attrs : bool | str = False
+        Carry the caller's columns through simplification. Off by default,
+        which reproduces upstream exactly: the Voronoi skeletons that replace
+        an artifact are created without attributes, and merged chains resolve
+        each column independently with ``"first"``.
+
+        When on, a replacement geometry inherits from the dominant street the
+        artifact consumed, and a merged chain takes every column from one
+        contributing edge -- the longest that has attributes -- so a row cannot
+        end up with one edge's ``class`` and another's speed. Pass a column
+        name instead of ``True`` (e.g. ``"class"``) to additionally allow the
+        representative's gaps to be filled from the longest row agreeing with
+        it on that column, which improves coverage without crossing a class
+        boundary. Geometry output is unaffected either way.
         Skip artifact clusters containing more than this many artifacts.
         Complements ``max_cluster_span`` for dense chains of small faces.
         ``None`` disables this guard.
@@ -630,8 +679,15 @@ def neatify_clusters(
     nodes = gpd.GeoSeries(_nodes_from_edges(streets.geometry))
 
     # Collect changes
+    attr_cols = (
+        attr_columns(streets.columns, streets.active_geometry_name)
+        if preserve_attrs
+        else []
+    )
     to_drop: list[int] = []
-    to_add: list[int] = []
+    to_add: list = (
+        _Provenance(streets[attr_cols], streets.length.values) if attr_cols else []
+    )
 
     oversized = _oversized_clusters(artifacts, max_cluster_span, max_cluster_artifacts)
     if oversized.any():
@@ -652,9 +708,12 @@ def neatify_clusters(
         # Get artifact cluster polygon
         cluster_geom = artifact.union_all()
         # Get edges relevant for an artifact
-        edges = streets.iloc[
-            streets.sindex.query(cluster_geom, predicate="intersects")
-        ].copy()
+        _pos = streets.sindex.query(cluster_geom, predicate="intersects")
+        edges = streets.iloc[_pos].copy()
+        # a road merely passing through the cluster contributes little of the
+        # geometry being collapsed, so weight donors by the length *inside* it
+        if attr_cols:
+            to_add.select(_pos, clipped_lengths(streets, _pos, cluster_geom))
 
         # Clusters of 2 or more nodes and 2 or more continuity groups
         nx_gx_cluster(
@@ -675,6 +734,9 @@ def neatify_clusters(
     # Note: ``to_add`` and ``to_drop`` lists shall be global and
     # this step should happen only once, not for every artifact
     new = gpd.GeoDataFrame(geometry=to_add, crs=streets.crs)
+    # index is still positional into ``to_add`` here; the concat below resets it
+    if attr_cols:
+        new = inherit(new, to_add, streets, attr_cols)
     new["_status"] = "new"
     new["geometry"] = new.line_merge().simplify(
         max_segment_length * simplification_factor
@@ -683,9 +745,11 @@ def neatify_clusters(
     agg: dict[str, str | typing.Callable] = {"_status": _status}
     for c in new_streets.columns.drop(new_streets.active_geometry_name):
         if c != "_status":
-            agg[c] = "first"
+            agg[c] = "dominant" if c in attr_cols else "first"
     new_streets = remove_interstitial_nodes(
-        new_streets[~new_streets.is_empty], aggfunc=agg
+        new_streets[~new_streets.is_empty],
+        aggfunc=agg,
+        dominant_key=dominant_key(preserve_attrs),
     ).drop_duplicates("geometry")
 
     return new_streets
@@ -805,6 +869,7 @@ def neatify(
     n_loops: int = 2,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Top-level workflow for simplifying street networks.
 
@@ -933,6 +998,20 @@ def neatify(
         carriageways), so this is off by default and their cost is bounded by
         ``geometry.VORONOI_POINT_BUDGET`` instead.
     max_cluster_artifacts : int | None = None
+    preserve_attrs : bool | str = False
+        Carry the caller's columns through simplification. Off by default,
+        which reproduces upstream exactly: the Voronoi skeletons that replace
+        an artifact are created without attributes, and merged chains resolve
+        each column independently with ``"first"``.
+
+        When on, a replacement geometry inherits from the dominant street the
+        artifact consumed, and a merged chain takes every column from one
+        contributing edge -- the longest that has attributes -- so a row cannot
+        end up with one edge's ``class`` and another's speed. Pass a column
+        name instead of ``True`` (e.g. ``"class"``) to additionally allow the
+        representative's gaps to be filled from the longest row agreeing with
+        it on that column, which improves coverage without crossing a class
+        boundary. Geometry output is unaffected either way.
         Skip artifact clusters containing more than this many artifacts.
         ``None`` disables it.
 
@@ -955,10 +1034,12 @@ def neatify(
     raw_streets = streets.copy()
 
     # NOTE: this keeps attributes but resets index
-    streets = fix_topology(streets, eps=eps)
+    streets = fix_topology(streets, eps=eps, preserve_attrs=preserve_attrs)
 
     # Merge nearby nodes (up to double of distance used in skeleton).
-    streets = consolidate_nodes(streets, tolerance=max_segment_length * 2.1)
+    streets = consolidate_nodes(
+        streets, tolerance=max_segment_length * 2.1, preserve_attrs=preserve_attrs
+    )
 
     # Identify artifacts
     artifacts, threshold = get_artifacts(
@@ -1012,6 +1093,7 @@ def neatify(
         angle_threshold=angle_threshold,
         max_cluster_span=max_cluster_span,
         max_cluster_artifacts=max_cluster_artifacts,
+        preserve_attrs=preserve_attrs,
     )
 
     # This is potentially fixing some minor erroneous edges coming from Voronoi
@@ -1046,6 +1128,9 @@ def neatify(
             consolidation_tolerance=consolidation_tolerance,
             eps=eps,
             angle_threshold=angle_threshold,
+            max_cluster_span=max_cluster_span,
+            max_cluster_artifacts=max_cluster_artifacts,
+            preserve_attrs=preserve_attrs,
         )
 
         # This is potentially fixing some minor erroneous edges coming from Voronoi
@@ -1068,6 +1153,7 @@ def neatify_loop(
     eps: float = 1e-4,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Perform an iteration of the simplification procedure which includes:
         1. Removal of false nodes
@@ -1116,7 +1202,25 @@ def neatify_loop(
     # Remove edges fully within the artifact (dangles).
     _, r_idx = streets.sindex.query(artifacts.geometry, predicate="contains")
     # Dropping may lead to new false nodes – drop those
-    streets = remove_interstitial_nodes(streets.drop(streets.index[r_idx]))
+    _attrs = (
+        attr_columns(streets.columns, streets.active_geometry_name)
+        if preserve_attrs
+        else []
+    )
+    # the dict has to name *every* column: anything omitted is dropped
+    _agg = (
+        {
+            c: ("dominant" if c in _attrs else "first")
+            for c in streets.columns.drop(streets.active_geometry_name)
+        }
+        if _attrs
+        else "first"
+    )
+    streets = remove_interstitial_nodes(
+        streets.drop(streets.index[r_idx]),
+        aggfunc=_agg,
+        dominant_key=dominant_key(preserve_attrs),
+    )
 
     # Filter singleton artifacts
     rook = graph.Graph.build_contiguity(artifacts, rook=True)
@@ -1142,6 +1246,7 @@ def neatify_loop(
             simplification_factor=simplification_factor,
             consolidation_tolerance=consolidation_tolerance,
             angle_threshold=angle_threshold,
+            preserve_attrs=preserve_attrs,
         )
     if not doubles.empty:
         streets = neatify_pairs(
@@ -1154,6 +1259,7 @@ def neatify_loop(
             consolidation_tolerance=consolidation_tolerance,
             max_cluster_span=max_cluster_span,
             max_cluster_artifacts=max_cluster_artifacts,
+            preserve_attrs=preserve_attrs,
         )
     if not clusters.empty:
         streets = neatify_clusters(
@@ -1166,6 +1272,7 @@ def neatify_loop(
             consolidation_tolerance=consolidation_tolerance,
             max_cluster_span=max_cluster_span,
             max_cluster_artifacts=max_cluster_artifacts,
+            preserve_attrs=preserve_attrs,
         )
 
     if "coins_group" in streets.columns:

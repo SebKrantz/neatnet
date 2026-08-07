@@ -67,6 +67,9 @@ def main():
     ap.add_argument("--label", default="")
     ap.add_argument("--voronoi-budget", default=None,
                     help="int, or 'none' to disable the densification cap")
+    ap.add_argument("--preserve-attrs", default=None,
+                    help="'1' for whole-row inheritance, or a key column name "
+                         "(e.g. 'class') to allow same-class gap filling")
     a = ap.parse_args()
 
     import neatnet
@@ -83,16 +86,20 @@ def main():
     gdf = gdf.to_crs("EPSG:4326" if a.chunked else a.crs)
     gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty].reset_index(drop=True)
 
+    preserve = a.preserve_attrs
+    if preserve is not None:
+        preserve = True if preserve in ("1", "true", "True") else preserve
+
     sampler = RSSSampler()
     sampler.start()
     t0 = time.time()
     if a.chunked:
         out = neatnet.neatify_chunked(
             gdf, tile_target=a.tile_target, n_jobs=a.n_jobs, halo=a.halo,
-            verbose=True,
+            verbose=True, **({"preserve_attrs": preserve} if preserve else {}),
         )
     else:
-        out = neatnet.neatify(gdf)
+        out = neatnet.neatify(gdf, **({"preserve_attrs": preserve} if preserve else {}))
     dt = time.time() - t0
     sampler.stop()
 

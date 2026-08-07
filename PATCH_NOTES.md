@@ -173,6 +173,83 @@ are fringe debris and seam nodes (an ordinary degree-2 node wherever a road
 meets a boundary, removed by any downstream chain contraction). 99% of each
 network's length lies within 10 m of the other.
 
+### 6. Attribute preservation — `neatify(preserve_attrs=…)`, `attrs.py`
+
+*(branch `feature/attr-preservation`)*
+
+Upstream flags this itself, in `neatify`: `# NOTE: this drops attributes`. The
+replacement geometries for an artifact are built as a bare
+`GeoDataFrame(geometry=to_add)`, so every caller column comes back null on them.
+On the global road base that was **39.6%** of output edges, and on rail 7.6% —
+concentrated exactly where the infrastructure is, because artifacts cluster on
+interchanges and dual carriageways.
+
+For a routing model this is not cosmetic. Speeds key on `class`, so
+unattributed motorway collapses to a mode default; and a downstream filter on
+`class` deletes those edges outright (in CPFlow that shattered the rail base to
+a 1.8% largest component).
+
+There is a second, quieter loss. Merged degree-2 chains aggregate with
+`"first"`, resolved **per column**. `"first"` skips nulls, which is what the
+upstream comment intends, but nothing keeps the columns on one row together: an
+edge can come out labelled `motorway` carrying the speed of a slip road that
+sorted first in the other column. Nothing downstream can detect that.
+
+`preserve_attrs=True` fixes both, at four sites where geometry is created
+without attributes (`neatify_singletons`, `neatify_clusters`, the spider legs in
+`consolidate_nodes`, and chains merged in `fix_topology`/`neatify_loop`):
+
+- **Provenance.** `to_add` becomes a list subclass that tags each entry with the
+  artifact that produced it. The artifact-resolution functions in `artifacts.py`
+  only ever `append`/`extend` that list, so this needs no signature changes.
+  A skeleton inherits from the dominant street the artifact consumed — weighted
+  by length *inside* the cluster, since a road merely passing through
+  contributes little of what is collapsed. Anything added outside an artifact
+  context falls back to the nearest attributed street.
+- **Whole-row aggregation.** A merged chain takes every column from one
+  contributing edge, the longest that has attributes. Passing a column name
+  (`preserve_attrs="class"`) additionally lets that row's gaps be filled from
+  the longest row agreeing with it on that column — more coverage, never across
+  a class boundary.
+
+Measured on the Cologne slice against the nearest-attributed-edge backfill that
+the CPFlow global build currently runs as a post-process:
+
+| | edges | null `class` | motorway km | effective speed |
+|---|---|---|---|---|
+| input | 26,568 | 0.0% | 1,853 | 71.45 km/h |
+| stock | 2,935 | 35.4% | 334 | 34.33 km/h |
+| + nearest-edge backfill | 2,935 | 0.0% | 784 | 61.00 km/h |
+| **`preserve_attrs=True`** | **2,935** | **0.0%** | **1,133** | **72.03 km/h** |
+| `preserve_attrs="class"` | 2,935 | 0.0% | 1,133 | 71.77 km/h |
+
+Effective speed is CPFlow's `edge_speed()` — per-edge speed where present, else
+a class default — aggregated as total km / total hours, i.e. the length-weighted
+harmonic mean, which is the average that preserves travel time. Backfilling
+after the fact leaves a **14.6% speed deficit**; inheriting at the source
+removes it. Motorway length is restored to 61% of input, which is the overall
+simplification rate (total km falls 37%), so motorway is now represented in
+proportion rather than being selectively destroyed.
+
+The two modes are within noise of each other here. `True` is the default
+recommendation: `"class"` fills ~1.5pp more speeds but slightly *lowers*
+effective speed, and a null speed is recoverable downstream through the class
+default table while a plausible wrong number is not.
+
+**Verified**: with `preserve_attrs=False` the Cologne output is byte-identical
+to stock — geometry and every column. With it on, geometry is still
+byte-identical; only the attribute columns change.
+
+### Known deviation: `split()` row order
+
+The vectorized `split()` (change 3) emits the same geometries in a different
+**row order** than the sequential upstream one, which rewrote the whole frame
+per split point, so an edge migrated to the end each time any point touched it.
+Reproducing that order means giving back the speedup. Verified set-identical on
+the `fix_topology` fixture and on real extracts, and nothing in the pipeline
+reads row order — `test_fix_topology` in this fork compares order-insensitively
+and says so.
+
 ## Using it
 
 ```python
@@ -189,6 +266,9 @@ neat = neatnet.neatify_chunked(
     n_jobs=6,
 )
 
+# keep the caller's columns instead of losing them on every new edge
+neat = neatnet.neatify(streets, preserve_attrs=True)
+
 # restore exact upstream behaviour
 neatnet.set_voronoi_point_budget(None)
 ```
@@ -201,7 +281,10 @@ the per-tile peak, so halving the tile size buys headroom for more workers.
 Changes 1, 2 and 3 are self-contained and behaviour-preserving by default (1
 and 3 exactly on road; 2 only alters clusters that would otherwise be unbounded)
 and are the natural candidates for a PR. Change 5 is additive — a new module, no
-existing call path touched.
+existing call path touched. Change 6 is also additive and off by default, and it
+closes a `# NOTE: this drops attributes` that upstream already acknowledges;
+the row-order deviation noted above is the one thing a PR would have to settle
+first, since upstream's `test_fix_topology` asserts order.
 
 ## Not done
 

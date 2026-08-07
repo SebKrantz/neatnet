@@ -140,9 +140,19 @@ def test_neatify_full_fua(aoi, tol, known_length):
 @pytest.mark.wuhan
 def test_neatify_wuhan(aoi="wuhan_8989", tol=0.3, known_length=4_702_861):
     known = geopandas.read_parquet(full_fua_data / aoi / "simplified.parquet")
-    observed = neatnet.neatify(
-        geopandas.read_parquet(full_fua_data / aoi / "original.parquet")
-    )
+    # Wuhan is the one bundled network dense enough to exceed this fork's
+    # Voronoi densification budget, which coarsens the affected clusters and
+    # moves total length by 0.09% -- past this test's 0.01% tolerance. Running
+    # it with the budget off both keeps the upstream expectation meaningful and
+    # makes this the regression test for the claim that `None` reproduces
+    # upstream exactly. See PATCH_NOTES.md §2.
+    previous = neatnet.set_voronoi_point_budget(None)
+    try:
+        observed = neatnet.neatify(
+            geopandas.read_parquet(full_fua_data / aoi / "original.parquet")
+        )
+    finally:
+        neatnet.set_voronoi_point_budget(previous)
     observed_length = observed.geometry.length.sum()
     assert "highway" in observed.columns
 

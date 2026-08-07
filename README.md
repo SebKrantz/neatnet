@@ -25,6 +25,15 @@
 > | `nodes.split()` splits each edge by all its points in one pass | ~150× faster on mis-noded input (rail); road output byte-identical |
 > | `artifacts.threshold_from_index` split out of `FaceArtifacts` | one threshold estimable from pooled samples; reproduces `FaceArtifacts.threshold` exactly |
 > | `neatnet.neatify_chunked` | tiled, multiprocess, bounded memory, per-tile local CRS |
+> | `neatify(preserve_attrs=True)` | keeps the caller's columns on edges neatnet creates and merges |
+>
+> On `preserve_attrs`: upstream notes `# NOTE: this drops attributes` in
+> `neatify`, and on a major-roads extract that is ~40% of output edges — the
+> Voronoi skeletons replacing each artifact are built without any. Merged chains
+> are also aggregated per column, so an edge can end up with one road's `class`
+> and another's speed. With `preserve_attrs=True` a new edge inherits from the
+> street the artifact consumed and a merged chain takes every column from a
+> single contributing edge. Geometry output is byte-identical either way.
 >
 > ```py
 > import neatnet
@@ -32,7 +41,8 @@
 > # large network in EPSG:4326: tiles in parallel, memory bounded by tile size
 > neat = neatnet.neatify_chunked("roads.parquet", tile_target=25_000, n_jobs=6)
 >
-> neatnet.set_voronoi_point_budget(None)   # exact upstream behaviour
+> neat = neatnet.neatify(streets, preserve_attrs=True)   # keep your columns
+> neatnet.set_voronoi_point_budget(None)                 # exact upstream behaviour
 > ```
 >
 > Measurements, the sweeps behind each default, and what was tried and rejected
