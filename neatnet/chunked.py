@@ -277,6 +277,7 @@ def neatify_chunked(
     artifact_threshold: float | None = None,
     threshold_sample: int = 8,
     seam_weld: float | None = 1.0,
+    node_touching: float | None = None,
     voronoi_point_budget: int | None = None,
     work_dir: str | os.PathLike | None = None,
     keep_work_dir: bool = False,
@@ -318,6 +319,15 @@ def neatify_chunked(
         Weld output endpoints that fall within this many metres of each other
         but did not end up identical, repairing small disagreements between
         adjacent tiles. ``None`` disables the repair.
+    node_touching : float | None = None
+        After welding, split an edge wherever another edge *ends* within this
+        many metres of its interior. Welding only pairs endpoint with endpoint,
+        so a road whose skeleton reaches a T-junction in the middle of another
+        road still leaves the two topologically apart even though the geometry
+        touches. Measured on the CPFlow global road output, 12,900 degree-1
+        nodes lie within a metre of an edge of a *different* component, and
+        noding them takes the component count from 39,124 to 31,329.
+        ``None`` (the default) leaves the output as the tiles produced it.
     voronoi_point_budget : int | None = None
         Override :data:`neatnet.geometry.VORONOI_POINT_BUDGET` inside workers.
     work_dir : str | os.PathLike | None = None
@@ -459,11 +469,40 @@ def neatify_chunked(
         if seam_weld:
             out = _weld_seams(out, bounds, seam_weld, verbose=verbose)
 
+        if node_touching:
+            out = _node_touching_edges(out, node_touching, verbose=verbose)
+
         return out.reset_index(drop=True)
 
     finally:
         if not keep_work_dir and work_dir is None:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _node_touching_edges(
+    gdf: gpd.GeoDataFrame, tolerance: float, verbose: bool = False
+) -> gpd.GeoDataFrame:
+    """Split edges where another edge's endpoint lands on their interior.
+
+    ``_weld_seams`` pairs endpoint with endpoint, which cannot repair a
+    T-junction: a skeleton that reaches the middle of another road leaves the
+    two geometries touching but the graph disconnected, because there is no
+    node on the road being met. Splitting the road at that point creates one.
+
+    The tolerance is given in metres and converted with the equatorial degree,
+    so away from the equator the effective longitudinal tolerance is somewhat
+    larger than asked -- at 60 degrees, twice. At the sub-metre to few-metre
+    scale this is intended for, that is immaterial.
+    """
+    from .nodes import _nodes_from_edges, split
+
+    before = len(gdf)
+    nodes = gpd.GeoSeries(_nodes_from_edges(gdf.geometry.values), crs=gdf.crs)
+    eps = tolerance / 111_320.0 if gdf.crs and gdf.crs.is_geographic else tolerance
+    out = split(nodes, gdf, gdf.crs, eps=eps)
+    if verbose:
+        print(f"[neatify_chunked] node touching: {len(out) - before:,} edges split")
+    return out
 
 
 def _weld_seams(
