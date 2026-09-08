@@ -273,6 +273,8 @@ def get_artifacts(
     area_threshold_circles: float | int = 5e4,
     isoareal_threshold_circles_enclosed: float | int = 0.75,
     isoperimetric_threshold_circles_touching: float | int = 0.9,
+    max_artifact_area: float | int | None = None,
+    max_artifact_width: float | int | None = None,
 ) -> tuple[gpd.GeoDataFrame, float | None]:
     """Extract face artifacts and return the FAI threshold.
     See :cite:`fleischmann_shape-based_2024` for more details.
@@ -347,6 +349,19 @@ def get_artifacts(
         is above the value passed to ``isoperimetric_threshold_circles_touching``,
         i.e., if its shape is close to circular;
         then it will be classified as an artifact.
+    max_artifact_area : float | int | None = None
+        Absolute veto: a face whose area exceeds this (in CRS units squared) is
+        never an artifact, whatever its face artifact index says and whichever
+        extension rule would otherwise promote it. ``None`` (the default)
+        disables the veto and reproduces upstream behaviour.
+    max_artifact_width : float | int | None = None
+        Absolute veto on face *width*, measured as the radius of the maximum
+        inscribed circle (``shapely.maximum_inscribed_circle``). The face
+        artifact index multiplies compactness by area, so it cannot tell a
+        30 m sliver running 20 km between two carriageways -- which should be
+        collapsed -- from a compact city block of the same index. Width can:
+        the sliver's inscribed circle is metres across, the block's is
+        hundreds. ``None`` (the default) disables the veto.
 
     Returns
     -------
@@ -384,6 +399,21 @@ def get_artifacts(
         else:
             threshold = fas.threshold
     polys.loc[polys["face_artifact_index"] < threshold, "is_artifact"] = True
+
+    # Absolute vetoes. A face that is too big, or too *wide*, is never an
+    # artifact -- not through the index, and not through the block/circle
+    # extensions below either, which is why the mask is re-applied inside the
+    # loop rather than only at the end. Off by default.
+    veto = np.zeros(len(polys), dtype=bool)
+    if max_artifact_area is not None:
+        veto |= polys.area.values > max_artifact_area
+    if max_artifact_width is not None:
+        radii = shapely.length(
+            shapely.maximum_inscribed_circle(polys.geometry.values)
+        )
+        veto |= radii > max_artifact_width
+    if veto.any():
+        polys.loc[veto, "is_artifact"] = False
 
     # compute area, isoareal quotient, and isoperimetric quotient
     polys["area_sqm"] = polys.area
@@ -433,6 +463,9 @@ def get_artifacts(
         cond_area = area < area_threshold_circles
         cond_metric = isoperimetric > isoperimetric_threshold_circles_touching
         polys.loc[cond_geom & cond_area & cond_metric, "is_artifact"] = True
+
+        if veto.any():
+            polys.loc[veto, "is_artifact"] = False
 
         artifact_count_after = sum(polys["is_artifact"])
         if artifact_count_after == artifact_count_before:

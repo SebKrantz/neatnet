@@ -603,6 +603,75 @@ def _oversized_clusters(
     return bad.reindex(comp).values
 
 
+def _split_clusters(
+    artifacts: gpd.GeoDataFrame, max_span: float | int | None
+) -> gpd.GeoDataFrame:
+    """Cut oversized artifact clusters into sub-clusters of bounded extent.
+
+    Rook contiguity chains every face artifact that merely touches another into
+    one component, so on a major-roads-only network the sliver polygons between
+    dual carriageways link end to end and a single "intersection" ends up
+    spanning a whole city -- and ``nx_gx_cluster`` then deletes every street
+    inside that component's hull and replaces the lot with one Voronoi
+    skeleton.
+
+    ``max_cluster_span`` answers that by leaving such components alone, which
+    forfeits the collapse of the dual carriageways and interchanges inside them
+    -- the reason for running the algorithm at all. This is the other answer:
+    keep skeletonising, but on pieces. A component whose bounding-box diagonal
+    exceeds ``max_span`` is recursively halved at the median of the longer axis
+    of its artifact centroids until every piece fits, and each piece becomes
+    its own cluster. Interchanges and carriageway pairs are far smaller than
+    any sensible ``max_span``, so they stay whole; what gets cut is the long
+    incidental chain between them.
+
+    Returns ``artifacts`` with a rewritten ``comp`` column. Splitting is a
+    no-op when ``max_span`` is ``None``.
+    """
+
+    if max_span is None:
+        return artifacts
+
+    comp = artifacts["comp"].to_numpy()
+    bounds = artifacts.bounds.to_numpy()
+    cx = 0.5 * (bounds[:, 0] + bounds[:, 2])
+    cy = 0.5 * (bounds[:, 1] + bounds[:, 3])
+
+    def span_of(idx: np.ndarray) -> float:
+        b = bounds[idx]
+        return float(
+            np.hypot(b[:, 2].max() - b[:, 0].min(), b[:, 3].max() - b[:, 1].min())
+        )
+
+    out = np.empty(len(artifacts), dtype=np.int64)
+    next_label = 0
+    for label in np.unique(comp):
+        members = np.flatnonzero(comp == label)
+        stack = [members]
+        while stack:
+            idx = stack.pop()
+            if len(idx) < 2 or span_of(idx) <= max_span:
+                out[idx] = next_label
+                next_label += 1
+                continue
+            b = bounds[idx]
+            wide = (b[:, 2].max() - b[:, 0].min()) >= (b[:, 3].max() - b[:, 1].min())
+            key = cx[idx] if wide else cy[idx]
+            cut = float(np.median(key))
+            left = key < cut
+            if left.all() or (~left).all():
+                # every centroid on one side (identical coordinates): stop here
+                out[idx] = next_label
+                next_label += 1
+                continue
+            stack.append(idx[left])
+            stack.append(idx[~left])
+
+    artifacts = artifacts.copy()
+    artifacts["comp"] = out
+    return artifacts
+
+
 def neatify_clusters(
     artifacts: gpd.GeoDataFrame,
     streets: gpd.GeoDataFrame,
@@ -614,6 +683,7 @@ def neatify_clusters(
     consolidation_tolerance: float | int = 10,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    cluster_split_span: float | int | None = None,
     preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Simplification of clusters of face artifacts – the third simplification step in
@@ -651,6 +721,13 @@ def neatify_clusters(
         *cost* is bounded by ``geometry.VORONOI_POINT_BUDGET`` instead. Use this
         only when such clusters should be left alone on quality grounds.
     max_cluster_artifacts : int | None = None
+    cluster_split_span : float | int | None = None
+        Cut clusters whose bounding-box diagonal exceeds this, in CRS units,
+        into sub-clusters that fit, instead of skeletonising the whole chain as
+        one. Unlike ``max_cluster_span`` the pieces are still simplified, so
+        interchanges and carriageway pairs inside a long chain are collapsed as
+        before; what stops is one skeleton standing in for a whole city.
+        ``None`` (the default) leaves clusters as rook contiguity found them.
     preserve_attrs : bool | str = False
         Carry the caller's columns through simplification. Off by default,
         which reproduces upstream exactly: the Voronoi skeletons that replace
@@ -703,6 +780,8 @@ def neatify_clusters(
         artifacts = artifacts[~oversized]
         if artifacts.empty:
             return streets
+
+    artifacts = _split_clusters(artifacts, cluster_split_span)
 
     for _, artifact in artifacts.groupby("comp"):
         # Get artifact cluster polygon
@@ -869,6 +948,9 @@ def neatify(
     n_loops: int = 2,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    cluster_split_span: float | int | None = None,
+    max_artifact_area: float | int | None = None,
+    max_artifact_width: float | int | None = None,
     preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Top-level workflow for simplifying street networks.
@@ -998,6 +1080,19 @@ def neatify(
         carriageways), so this is off by default and their cost is bounded by
         ``geometry.VORONOI_POINT_BUDGET`` instead.
     max_cluster_artifacts : int | None = None
+    cluster_split_span : float | int | None = None
+        Cut clusters larger than this (bounding-box diagonal, CRS units) into
+        sub-clusters that fit, and simplify each. The middle course between
+        skeletonising a chain that spans a whole city and, as
+        ``max_cluster_span`` does, leaving it untouched.
+    max_artifact_area : float | int | None = None
+        A face larger than this is never an artifact. Off by default.
+    max_artifact_width : float | int | None = None
+        A face wider than this -- radius of its maximum inscribed circle -- is
+        never an artifact, whatever its face artifact index. The index is
+        compactness times area, so it cannot separate a 30 m sliver between
+        carriageways from a compact block of equal index; width can. Off by
+        default.
     preserve_attrs : bool | str = False
         Carry the caller's columns through simplification. Off by default,
         which reproduces upstream exactly: the Voronoi skeletons that replace
@@ -1053,6 +1148,8 @@ def neatify(
         area_threshold_circles=area_threshold_circles,
         isoareal_threshold_circles_enclosed=isoareal_threshold_circles_enclosed,
         isoperimetric_threshold_circles_touching=isoperimetric_threshold_circles_touching,
+        max_artifact_area=max_artifact_area,
+        max_artifact_width=max_artifact_width,
     )
 
     # If no artifacts return either the raw streets or topologically-fixed streets
@@ -1093,6 +1190,7 @@ def neatify(
         angle_threshold=angle_threshold,
         max_cluster_span=max_cluster_span,
         max_cluster_artifacts=max_cluster_artifacts,
+        cluster_split_span=cluster_split_span,
         preserve_attrs=preserve_attrs,
     )
 
@@ -1113,6 +1211,8 @@ def neatify(
             isoperimetric_threshold_circles_touching=isoperimetric_threshold_circles_touching,
             exclusion_mask=exclusion_mask,
             predicate=predicate,
+            max_artifact_area=max_artifact_area,
+            max_artifact_width=max_artifact_width,
         )
 
         if artifacts.empty:
@@ -1130,6 +1230,7 @@ def neatify(
             angle_threshold=angle_threshold,
             max_cluster_span=max_cluster_span,
             max_cluster_artifacts=max_cluster_artifacts,
+            cluster_split_span=cluster_split_span,
             preserve_attrs=preserve_attrs,
         )
 
@@ -1153,6 +1254,7 @@ def neatify_loop(
     eps: float = 1e-4,
     max_cluster_span: float | int | None = None,
     max_cluster_artifacts: int | None = None,
+    cluster_split_span: float | int | None = None,
     preserve_attrs: bool | str = False,
 ) -> gpd.GeoDataFrame:
     """Perform an iteration of the simplification procedure which includes:
@@ -1272,6 +1374,7 @@ def neatify_loop(
             consolidation_tolerance=consolidation_tolerance,
             max_cluster_span=max_cluster_span,
             max_cluster_artifacts=max_cluster_artifacts,
+            cluster_split_span=cluster_split_span,
             preserve_attrs=preserve_attrs,
         )
 
