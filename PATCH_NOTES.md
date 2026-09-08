@@ -240,6 +240,57 @@ default table while a plausible wrong number is not.
 to stock — geometry and every column. With it on, geometry is still
 byte-identical; only the attribute columns change.
 
+### 7. Guards on artifact detection and cluster size
+
+*(branch `feature/artifact-guards`)*
+
+Three optional guards, all `None` by default, so the default path is unchanged
+(verified: `neatify` on a Leipzig extract returns a byte-identical geometry
+multiset, sha256 `1905d3ab…`, on this branch and on `feature/attr-preservation`).
+
+**`neatify(max_artifact_width=…)`** — a face whose maximum inscribed circle has
+a radius larger than this is never an artifact. The face artifact index is
+`ln(compactness x area)`, which cannot tell a 30 m sliver running kilometres
+between two carriageways — which *should* collapse — from a compact city block
+of the same index. Width can. On an Overture motorway/trunk/primary extract this
+is the difference the threshold is being asked to make and cannot:
+
+| FAI band | Leipzig faces | inscribed radius median / max | Riyadh faces | inscribed radius median / max |
+|---|---|---|---|---|
+| < 8.27 (auto) | 1,912 | 7.7 / 54.5 m | 1,964 | 10.1 / 154.9 m |
+| 8.27–10 | 253 | 60.6 / 105.5 m | 131 | 69.9 / 160.4 m |
+| 10–11 | 8 | 102.1 / 116.7 m | 21 | 115.0 / 150.0 m |
+| 11–12 | 5 | 179.0 / 207.8 m | 10 | 163.1 / 204.7 m |
+| 12–13 | 3 | 303.8 / 313.5 m | 6 | 366.0 / 399.5 m |
+
+Everything the threshold adds between 10 and 13 is a real city block 0.06–1.05
+km² in area with an inscribed radius of 102–400 m; every sliver and interchange
+face below it is under ~105 m. `max_artifact_area` exists too and is the weaker
+guard: area confounds width with length, and the 8.27–10 band already reaches
+113,079 m² in Leipzig and 223,617 m² in Riyadh.
+
+The veto is applied both to the index test and inside the block/circle extension
+loop, so the extensions cannot promote a vetoed face either.
+
+**`neatify(cluster_split_span=…)`** — an oversized rook cluster is recursively
+halved at the median of the longer axis of its artifact centroids until every
+piece fits, and each piece is skeletonised separately. This is the alternative
+to `max_cluster_span`, which skips such clusters entirely and thereby forfeits
+the simplification (change 4 above, and measured again here: on a Leipzig bbox
+`max_cluster_span=2000` leaves 5,273 edges instead of 2,509 with 1,068 faces
+under 10⁴ m² instead of 54, and motorway length at 99.6 % of raw — i.e. nothing
+was merged at all).
+
+Why a guard is needed at all: rook contiguity chains face artifacts that merely
+touch, so on a major-roads network one "intersection" spans a city. Measured on
+the Leipzig city centre at threshold 13, 107 of 213 artifacts form one cluster
+spanning 15.4 km whose polygon contains — and `nx_gx_cluster` therefore deletes
+— 88.7 of 286 km of street. The awkward part is that the Magdeburg motorway
+junction, which is exactly the collapse the algorithm is wanted for, is the same
+shape: 102 artifacts, 10.4 km span, 78.3 of 186.5 km inside. No cluster-level
+statistic separates the two, which is why the width veto on individual faces is
+the more discriminating guard of the two.
+
 ### Known deviation: `split()` row order
 
 The vectorized `split()` (change 3) emits the same geometries in a different
