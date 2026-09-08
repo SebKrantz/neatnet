@@ -302,9 +302,12 @@ met. `node_touching` splits the road at that point after the weld.
 
 Measured on the 1.22M-edge global road output: 12,900 degree-1 nodes lie within
 a metre of an edge of a *different* component. Running the pass at 1 m splits
-6,159 edges in 83 s and takes the component count from 40,592 to 37,421; at 5 m
-it splits twice as many edges and merges nothing further (37,422), so 1 m is the
-setting. Off by default.
+6,159 edges in 83 s and takes the component count from 40,592 to 37,421. At 5 m
+it splits twice as many edges and merges nothing further (37,422). At 20 m it
+does reach 32,991 — but at the price of 99,159 extra edges, and 20 m is wide
+enough to weld a road to the one it passes *under*, which on a network with
+grade separation is a fabricated junction. 1 m is the setting to use. Off by
+default.
 
 This does not close the whole gap — the same output has 39–41k components
 against 4,765 for the raw base, and welding *every* node pair within 200 m only
