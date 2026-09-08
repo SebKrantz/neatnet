@@ -291,6 +291,26 @@ shape: 102 artifacts, 10.4 km span, 78.3 of 186.5 km inside. No cluster-level
 statistic separates the two, which is why the width veto on individual faces is
 the more discriminating guard of the two.
 
+### 8. `neatify_chunked(node_touching=…)` — node the T-junctions
+
+*(branch `feature/artifact-guards`)*
+
+`_weld_seams` pairs endpoint with endpoint. That cannot repair a T-junction: a
+skeleton that reaches the middle of another road leaves the two geometries
+touching and the graph disconnected, because there is no node on the road being
+met. `node_touching` splits the road at that point after the weld.
+
+Measured on the 1.22M-edge global road output: 12,900 degree-1 nodes lie within
+a metre of an edge of a *different* component. Running the pass at 1 m splits
+6,159 edges in 83 s and takes the component count from 40,592 to 37,421; at 5 m
+it splits twice as many edges and merges nothing further (37,422), so 1 m is the
+setting. Off by default.
+
+This does not close the whole gap — the same output has 39–41k components
+against 4,765 for the raw base, and welding *every* node pair within 200 m only
+reaches 8,728 — so most of the fragmentation is genuine separation, not
+mis-noding. It is, however, the part that is free to fix.
+
 ### Known deviation: `split()` row order
 
 The vectorized `split()` (change 3) emits the same geometries in a different
